@@ -10,8 +10,10 @@ from PIL import Image, ImageDraw
 from .build import Built
 from .dds import dxt1_mipmapped
 from .kn5 import Material, Mesh, Node, dummy, write_kn5
+from .textures import asphalt, edge_blocks
 
-# Road from Los Setto's tuned values; grass drivable (rally-like) so a trip onto the verge isn't the end of the run.
+# Road from Los Setto's tuned values; edge strips (concrete grass blocks) bumpy with a little less grip; grass
+# drivable (rally-like) so a trip onto the verge isn't the end of the run.
 SURFACES = """[SURFACE_0]
 KEY=ROAD
 FRICTION=0.99
@@ -29,6 +31,23 @@ VIBRATION_GAIN=0
 VIBRATION_LENGTH=0
 
 [SURFACE_1]
+KEY=KERB
+FRICTION=0.9
+DAMPING=0
+WAV=kerb.wav
+WAV_PITCH=1.1
+FF_EFFECT=1
+DIRT_ADDITIVE=0
+IS_VALID_TRACK=1
+BLACK_FLAG_TIME=0
+SIN_HEIGHT=0.012
+SIN_LENGTH=0.17
+IS_PITLANE=0
+VIBRATION_GAIN=0.8
+VIBRATION_LENGTH=0.17
+_EXT_SURFACE_TYPE=KERB
+
+[SURFACE_2]
 KEY=GRASS
 FRICTION=0.66
 DAMPING=0.04
@@ -44,7 +63,6 @@ IS_PITLANE=0
 VIBRATION_GAIN=0.15
 VIBRATION_LENGTH=0.5
 _EXT_SURFACE_TYPE=GRASS
-_EXT_PERLIN_NOISE=1
 """
 
 START_AT = 10.0  # metres along the road where the car stands
@@ -83,19 +101,20 @@ def write(out: Path, name: str, b: Built, photos: dict[tuple[int, int], Image.Im
     (folder / "data").mkdir(parents=True, exist_ok=True)
     (folder / "ui").mkdir(parents=True, exist_ok=True)
 
-    textures: dict[str, bytes] = {}
-    materials: list[Material] = [Material("physics")]
+    textures: dict[str, bytes] = {"asphalt.dds": dxt1_mipmapped(asphalt()),
+                                  "edge_blocks.dds": dxt1_mipmapped(edge_blocks())}
+    materials: list[Material] = [Material("physics"), Material("asphalt", "asphalt.dds", 0.45, 0.45),
+                                 Material("edge_blocks", "edge_blocks.dds", 0.45, 0.45)]
     nodes: list[Node] = [Node(f"1{key}", mesh, 0, visible=False) for key, mesh in b.physics.items() if mesh.indices]
+    nodes += [Node(f"asphalt_{k}", m, 1) for k, m in sorted(b.asphalt.items()) if m.indices]
+    nodes += [Node(f"edge_{k}", m, 2) for k, m in sorted(b.edges.items()) if m.indices]
     for key in sorted(b.looks):
-        ground, road = b.looks[key]
+        ground = b.looks[key]
         tex = f"photo_{key[0]}_{key[1]}.dds"
         textures[tex] = dxt1_mipmapped(photos[key])
         materials.append(Material(f"photo_{key[0]}_{key[1]}", tex))
-        mid = len(materials) - 1
         if ground.indices:
-            nodes.append(Node(f"ground_{key[0]}_{key[1]}", ground, mid))
-        if road.indices:
-            nodes.append(Node(f"road_{key[0]}_{key[1]}", road, mid))
+            nodes.append(Node(f"ground_{key[0]}_{key[1]}", ground, len(materials) - 1))
     if bg is not None and bg.indices and bg_photo is not None:
         textures["background.dds"] = dxt1_mipmapped(bg_photo)
         materials.append(Material("background", "background.dds"))

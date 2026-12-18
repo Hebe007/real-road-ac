@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from realroad.build import Heights, Settings, background, corridor, fill_gaps, road_heights
+from realroad.build import Heights, Settings, background, corridor, fill_gaps, merge, road_heights
 from realroad.kn5 import Mesh
 
 
@@ -25,6 +25,11 @@ def build(ground=None, s=None):
     return c, corridor(c, hr, ground, (75.0, 50.0), s or Settings()), hr
 
 
+def phys(b, key):
+    """All physics pieces of one surface as one mesh."""
+    return merge(*[m for k, m in b.physics.items() if k.split("_")[0] == key])
+
+
 def tri_normals(m: Mesh):
     v = np.asarray(m.vertices)
     t = np.asarray(m.indices).reshape(-1, 3)
@@ -44,30 +49,31 @@ def test_fill_gaps_is_smooth_and_keeps_known_values():
 
 def test_ground_and_road_face_up_and_road_is_on_top():
     c, b, hr = build()
-    for key in ("GRASS", "ROAD"):
-        n, _ = tri_normals(b.physics[key])
+    for key in ("GRASS", "ROAD", "KERB"):
+        n, _ = tri_normals(phys(b, key))
         assert (n[:, 1] > 0.9).all(), key
     # stored normals up too
-    assert min(n[1] for n in b.physics["ROAD"].normals) > 0.9
-    road_y = np.asarray(b.physics["ROAD"].vertices)[:, 1]
-    ground_y = np.asarray(b.physics["GRASS"].vertices)[:, 1]
+    assert min(n[1] for n in phys(b, "ROAD").normals) > 0.9
+    road_y = np.asarray(phys(b, "ROAD").vertices)[:, 1]
+    ground_y = np.asarray(phys(b, "GRASS").vertices)[:, 1]
     assert road_y.min() > ground_y.min()  # ground under the road sinks below it
 
 
 def test_road_width_and_heights_follow_slope():
     s = Settings(road_width=6.0)
     c, b, hr = build(flat(0.0, 0.01), s)
-    v = np.asarray(b.physics["ROAD"].vertices)
+    v = np.asarray(b.physics["ROAD_0"].vertices)
     left, right = v[0::3], v[2::3]
     w = np.hypot(left[:, 0] - right[:, 0], left[:, 2] - right[:, 2])
     assert np.allclose(w, 6.0, atol=0.05)
+    v = np.asarray(phys(b, "ROAD").vertices)
     assert abs(v[:, 1].max() - (0.01 * 150 + s.camber)) < 0.1  # east end higher
 
 
 def test_walls_surround_the_corridor_facing_in():
     s = Settings()
     c, b, _ = build(s=s)
-    n, centres = tri_normals(b.physics["WALL"])
+    n, centres = tri_normals(phys(b, "WALL"))
     assert len(n) > 100
     assert np.allclose(n[:, 1], 0, atol=1e-6)  # upright
     # every wall faces towards the centre line
@@ -82,15 +88,13 @@ def test_walls_surround_the_corridor_facing_in():
 
 def test_looks_are_double_sided_with_photo_uvs():
     _, b, _ = build()
-    assert b.looks
-    for ground, road in b.looks.values():
-        for m in (ground, road):
-            if not m.indices:
-                continue
-            n, _ = tri_normals(m)
-            assert (n[:, 1] > 0).sum() == (n[:, 1] < 0).sum()
-            uv = np.asarray(m.uvs)
-            assert uv.min() > -0.01 and uv.max() < 1.01
+    assert b.looks and b.asphalt and b.edges
+    for m in [*b.looks.values(), *b.asphalt.values(), *b.edges.values()]:
+        n, _ = tri_normals(m)
+        assert (n[:, 1] > 0).sum() == (n[:, 1] < 0).sum()
+    for m in b.looks.values():
+        uv = np.asarray(m.uvs)
+        assert uv.min() > -0.01 and uv.max() < 1.01
 
 
 def test_background_leaves_a_hole_and_sits_lower():
@@ -114,3 +118,50 @@ def test_bridge_gap_is_a_straight_line():
     ground = Heights(fill_gaps(h) - np.isnan(h) * 2.0, -50.0, 50.0, 1.0)  # filled 2 m lower: must not be used
     r = road_heights(c, ground, survey=survey)
     assert np.allclose(r, 1.0, atol=1e-3)
+
+
+def test_edge_strips_sit_just_below_the_asphalt_either_side():
+    s = Settings(road_width=4.0, edge=0.5)
+    c, b, hr = build(s=s)
+    k = np.asarray(phys(b, "KERB").vertices)
+    r = np.asarray(phys(b, "ROAD").vertices)
+    assert k[:, 1].max() < r[:, 1].max()
+    # on the straight (first 100 m, AC z = -(0 - 50) = 50): the strips are 2.0..2.5 m from the centre
+    straight = (k[:, 0] + 75 > 10) & (k[:, 0] + 75 < 100)
+    off = np.abs(-k[straight, 2] + 50)
+    assert off.min() > 1.95 and off.max() < 2.55
+    assert (off < 2.25).any() and (off > 2.25).any()
+
+
+def test_ground_stays_below_road_and_edges():
+    c, b, hr = build()
+    g = phys(b, "GRASS")
+    gv = np.asarray(g.vertices)
+    for key in ("ROAD", "KERB"):
+        v = np.asarray(phys(b, key).vertices)
+        # the ground vertex nearest each road vertex (2 m grid: within 1.5 m) is lower
+        from scipy.spatial import cKDTree
+        d, i = cKDTree(gv[:, [0, 2]]).query(v[:, [0, 2]])
+        assert (gv[i, 1] < v[:, 1] - 0.01).all(), key
+
+
+def test_physics_comes_in_pieces_along_the_road():
+    s = Settings(segment=100.0)
+    _, b, _ = build(s=s)
+    pieces = {k.split("_")[1] for k in b.physics}
+    assert len(pieces) >= 3
+    for k, m in b.physics.items():
+        v = np.asarray(m.vertices)
+        span = np.hypot(np.ptp(v[:, 0]), np.ptp(v[:, 2]))
+        assert span < 100 + 2 * s.corridor + 10, k
+
+
+def test_background_stays_under_the_detailed_ground():
+    xs = np.arange(-100, 300, 1.0) + 0.5
+    h = np.tile(np.where(np.abs(xs - 50) < 2, -1.0, 2.0), (400, 1)).astype(np.float32)  # a 1 m deep ditch
+    fine = Heights(h, -100.0, 300.0, 1.0)
+    coarse = Heights(np.full((50, 50), 2.0, np.float32), -100.0, 300.0, 8.0)  # misses the ditch
+    m = background(coarse, (-100, -100, 300, 300), 20.0, (0.0, 0.0), drop=0.3, floor=fine)
+    v = np.asarray(m.vertices)
+    near = np.abs(v[:, 0] - 50) <= 20
+    assert (v[near, 1] <= -1.3 + 1e-6).all()

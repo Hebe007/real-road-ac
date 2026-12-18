@@ -35,9 +35,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", default="real_road", help="track folder name (letters, digits, _)")
     ap.add_argument("--title", help="name shown in the game")
     ap.add_argument("--out", type=Path, default=Path("out"))
-    ap.add_argument("--width", type=float, default=Settings.road_width, help="road width in metres")
+    ap.add_argument("--width", type=float, default=Settings.road_width, help="asphalt width in metres")
+    ap.add_argument("--edge", type=float, default=Settings.edge, help="bumpy edge strip each side, metres (0 = none)")
     ap.add_argument("--corridor", type=float, default=Settings.corridor, help="drivable metres either side")
-    ap.add_argument("--texture", type=int, default=1024, help="photo pixels per 256 m tile (1024 or 2048)")
+    ap.add_argument("--texture", type=int, default=2048, help="photo pixels per 256 m tile (1024 or 2048)")
     ap.add_argument("--reverse", action="store_true", help="drive it the other way")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     names = [n for i, n in enumerate(names) if i == 0 or n != names[i - 1]]
     log.info("route: %s", " > ".join(names))
 
-    s = Settings(road_width=args.width, corridor=args.corridor)
+    s = Settings(road_width=args.width, edge=args.edge, corridor=args.corridor)
     c = smooth_centerline(line, 1.0, 4.0)
     length = float(np.hypot(*np.diff(c, axis=0).T).sum())
     log.info("length: %.2f km", length / 1000)
@@ -99,13 +100,13 @@ def main(argv: list[str] | None = None) -> int:
         d, _ = tree.query(np.column_stack([x.ravel(), y.ravel()]), distance_upper_bound=s.corridor)
         return (d < s.corridor - bg_cell * 0.75).reshape(x.shape)
 
-    bg = background(bg_ground, bg_box, bg_cell, origin, hole=hole)
+    bg = background(bg_ground, bg_box, bg_cell, origin, hole=hole, floor=ground)
     bg_photo = pdok.photo(bg_box, 2048)
 
     preview = _preview(bg_photo, bg_box, c)
     title = args.title or (" - ".join(dict.fromkeys(r.place for r in used if r.place)) or args.name)
     desc = "Real road: " + " > ".join(names) + ". Open data via PDOK: heights AHN, road map NWB, aerial photos Beeldmateriaal Nederland (CC BY 4.0)."
-    folder = write(args.out, args.name, b, photos, s.tile, bg, bg_photo, s.road_width, title, desc, preview, length)
+    folder = write(args.out, args.name, b, photos, s.tile, bg, bg_photo, s.road_width + 2 * s.edge, title, desc, preview, length)
     preview.convert("RGB").save(args.out / f"{args.name}_route.jpg", quality=88)
     zip_path = shutil.make_archive(str(args.out / args.name), "zip", args.out, args.name)
     kn5 = folder / f"{args.name}.kn5"

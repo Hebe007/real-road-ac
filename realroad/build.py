@@ -1,9 +1,10 @@
 """Ground, road and walls along a centre line, in Assetto Corsa space (X east, Y up, Z south, metres).
 
 Physics and looks are separate meshes:
-- physics (invisible): 1ROAD (the road strip), 1GRASS (the ground of the corridor), 1WALL (around the corridor);
-- looks: the same ground and road with the aerial photo on them, drawn from both sides (so they show whichever way
-  round AC culls), plus a coarse background landscape out to the horizon.
+- physics (invisible), in pieces of 250 m along the road: 1ROAD (asphalt), 1KERB (the bumpy edge strips),
+  1GRASS (the ground of the corridor), 1WALL (around the corridor);
+- looks, drawn from both sides (so they show whichever way round AC culls): asphalt and edge strips with tiled
+  textures, the ground with the aerial photo, plus a coarse background landscape out to the horizon.
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, gaussian_filter1d
+from scipy.ndimage import gaussian_filter, gaussian_filter1d, minimum_filter
 from scipy.spatial import cKDTree
 
 from .kn5 import Mesh
@@ -20,12 +21,14 @@ from .route import resample
 
 @dataclass
 class Settings:
-    road_width: float = 5.0  # metres, the tarmac
+    road_width: float = 4.5  # metres, the asphalt
+    edge: float = 0.5  # bumpy strip (concrete grass blocks) on each side of the asphalt
     corridor: float = 30.0  # metres either side of the road centre that you can drive on
     cell: float = 2.0  # ground grid
     tile: float = 256.0  # metres of ground per photo texture
     camber: float = 0.04  # road centre this much higher than its edges
-    sink: float = 0.04  # ground under the road this much lower than the road (so the road is drawn on top)
+    sink: float = 0.08  # ground under the asphalt this much lower (under the edge strips 0.05)
+    segment: float = 250.0  # metres of road per physics piece
     wall_height: float = 3.0
 
 
@@ -76,10 +79,17 @@ def fill_gaps(h: np.ndarray) -> np.ndarray:
     return out
 
 
+ASPHALT_TEX = 3.0  # metres of road per repeat of the asphalt texture
+EDGE_TEX = 1.0  # ... of the edge-block texture
+EDGE_DROP = (0.015, 0.03)  # edge strip below the asphalt: inner side, outer side
+
+
 @dataclass
 class Built:
-    physics: dict[str, Mesh] = field(default_factory=dict)  # "ROAD", "GRASS", "WALL"
-    looks: dict[tuple[int, int], tuple[Mesh, Mesh]] = field(default_factory=dict)  # tile -> (ground, road)
+    physics: dict[str, Mesh] = field(default_factory=dict)  # "ROAD_3", "KERB_3", "GRASS_3", "WALL_3" (piece 3)
+    looks: dict[tuple[int, int], Mesh] = field(default_factory=dict)  # photo tile -> ground
+    asphalt: dict[int, Mesh] = field(default_factory=dict)  # piece -> asphalt (looks)
+    edges: dict[int, Mesh] = field(default_factory=dict)  # piece -> edge strips (looks)
     centre: np.ndarray | None = None  # centre line, AC x/z, 1 m apart
     road_y: np.ndarray | None = None  # road height along it
 
@@ -123,76 +133,123 @@ def corridor(c: np.ndarray, hr: np.ndarray, ground: Heights, origin: tuple[float
     cx, cy = np.meshgrid(xs[:-1] + s.cell / 2, ys[:-1] + s.cell / 2)
     cd, _ = tree.query(np.column_stack([cx.ravel(), cy.ravel()]), distance_upper_bound=s.corridor + 1)
     inside = (cd <= s.corridor).reshape(ncy, ncx)
-    # heights of every lattice vertex: the road level under and beside the road, blending into the survey
+    # heights of every lattice vertex: just under the road beneath and beside it, blending into the survey
     gx, gy = np.meshgrid(xs, ys)
     px, py = gx.ravel(), gy.ravel()
-    vd, vi = tree.query(np.column_stack([px, py]), distance_upper_bound=hw + 5)
+    vd, vi = tree.query(np.column_stack([px, py]), distance_upper_bound=hw + s.edge + 6)
     vi = np.minimum(vi, len(dense) - 1)
     g = ground.at(px, py)
-    under = dense_h[vi] - s.sink
-    t = np.clip((vd - (hw + 0.3)) / 3.7, 0, 1)
+    drop = np.interp(vd, [hw - 0.3, hw], [s.sink, 0.05])
+    under = dense_h[vi] - drop
+    t = np.clip((vd - (hw + s.edge + 0.3)) / 4.0, 0, 1)
     t = t * t * (3 - 2 * t)
     H = (under * (1 - t) + g * t).reshape(gx.shape)
     dzx = np.gradient(H, s.cell, axis=1)  # dh/dx (east)
     dzy = np.gradient(H, s.cell, axis=0)  # dh/dy (north: ys grow northwards)
 
+    def piece(points_rd: np.ndarray) -> np.ndarray:
+        """Which 250 m piece of road each point is beside."""
+        _, i = tree.query(points_rd)
+        return (i * 0.5 // s.segment).astype(int)
+
+    def piece_ac(m: Mesh) -> list[int]:
+        """Piece of each triangle of an AC-space mesh, by its middle."""
+        v = np.asarray(m.vertices)
+        mid = v[np.asarray(m.indices).reshape(-1, 3)].mean(axis=1)
+        return piece(np.column_stack([mid[:, 0] + ox, -mid[:, 2] + oy])).tolist()
+
     out = Built()
-    # physics ground: one mesh over every inside cell
-    out.physics["GRASS"] = _grid_mesh(np.argwhere(inside), xs, ys, H, dzx, dzy, ox, oy)
-    # looks: per photo tile, ground + road, both sides
-    tiles: dict[tuple[int, int], list] = {}
     cells = np.argwhere(inside)
+    grass = _grid_mesh(cells, xs, ys, H, dzx, dzy, ox, oy)
+    for k, m in split_by(grass, piece_ac(grass)).items():
+        out.physics[f"GRASS_{k}"] = m
+    # ground looks: per photo tile, both sides
     tx = np.floor((xs[cells[:, 1]] + s.cell / 2) / s.tile).astype(int)
     ty = np.floor((ys[cells[:, 0]] + s.cell / 2) / s.tile).astype(int)
     for key in set(zip(tx.tolist(), ty.tolist())):
         sel = cells[(tx == key[0]) & (ty == key[1])]
-        m = _grid_mesh(sel, xs, ys, H, dzx, dzy, ox, oy, uv_tile=(key, s.tile), origin_rd=(ox, oy))
-        tiles[key] = [m, Mesh()]
+        out.looks[key] = both_sides(_grid_mesh(sel, xs, ys, H, dzx, dzy, ox, oy, uv_tile=(key, s.tile)))
 
-    # road strip: three rows across (edge, crown, edge), a slice every 2 m
-    step = 2.0
-    k = max(1, int(round(step)))
-    idx = np.arange(0, len(c), k)
+    # road: a slice across every 2 m: edge strip, asphalt (edge, crown, edge), edge strip
+    idx = np.arange(0, len(c), 2)
     if idx[-1] != len(c) - 1:
         idx = np.append(idx, len(c) - 1)
     rc, rh = c[idx], hr[idx]
+    along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(rc, axis=0).T))])
     tg = np.gradient(rc, axis=0)
     tg /= np.maximum(np.linalg.norm(tg, axis=1, keepdims=True), 1e-9)
     nrm = np.column_stack([-tg[:, 1], tg[:, 0]])  # to the left
-    rows = [(hw, 0.0), (0.0, s.camber), (-hw, 0.0)]
-    pts = np.stack([np.column_stack([rc + nrm * off, rh + up]) for off, up in rows], axis=1)  # (n, 3, xyh)
-    road = Mesh()
-    for i in range(len(rc)):
-        for j in range(3):
-            x, y, h = pts[i, j]
-            road.vertices.append((x - ox, h, -(y - oy)))
-    for i in range(len(rc) - 1):
-        for j in range(2):
-            a, b, cc, d = i * 3 + j, i * 3 + j + 1, (i + 1) * 3 + j, (i + 1) * 3 + j + 1
-            road.indices += _up(road.vertices, a, b, cc) + _up(road.vertices, b, d, cc)
-    road.normals = vertex_normals(road)
-    out.physics["ROAD"] = road
-    # looks: each road quad goes to the tile under its middle
-    for i in range(len(rc) - 1):
-        mid = (pts[i, 1, :2] + pts[i + 1, 1, :2]) / 2
-        key = (int(math.floor(mid[0] / s.tile)), int(math.floor(mid[1] / s.tile)))
-        m = tiles.setdefault(key, [Mesh(), Mesh()])[1]
-        base = len(m.vertices)
-        for ii in (i, i + 1):
-            for j in range(3):
-                x, y, h = pts[ii, j]
-                m.vertices.append((x - ox, h, -(y - oy)))
-                m.normals.append(road.normals[ii * 3 + j])
-                m.uvs.append(_uv(x, y, key, s.tile))
-        for j in range(2):
-            a, b, cc, d = base + j, base + j + 1, base + 3 + j, base + 3 + j + 1
-            m.indices += _up(m.vertices, a, b, cc) + _up(m.vertices, b, d, cc)
-    for key, (gm, rm) in tiles.items():
-        out.looks[key] = (both_sides(gm), both_sides(rm))
+    e_in, e_out = EDGE_DROP
+    rows = [(hw + s.edge, -e_out), (hw, -e_in), (hw, 0.0), (0.0, s.camber), (-hw, 0.0), (-hw, -e_in),
+            (-hw - s.edge, -e_out)]
+    pts = np.stack([np.column_stack([rc + nrm * off, rh + up]) for off, up in rows], axis=1)  # (n, 7, xyh)
+    offs = [off for off, _ in rows]
 
-    out.physics["WALL"] = _walls(inside, xs, ys, H, ox, oy, s.wall_height)
+    def strip(i0: int, i1: int, cols: list[int], u_of, tex: float) -> Mesh:
+        m = Mesh()
+        for i in range(i0, i1 + 1):
+            for j in cols:
+                x, y, h = pts[i, j]
+                m.vertices.append((float(x - ox), float(h), float(-(y - oy))))
+                m.uvs.append((u_of(offs[j]) / tex, float(along[i]) / tex))
+        w = len(cols)
+        for i in range(i1 - i0):
+            for j in range(w - 1):
+                a, b, cc, d = i * w + j, i * w + j + 1, (i + 1) * w + j, (i + 1) * w + j + 1
+                m.indices += _up(m.vertices, a, b, cc) + _up(m.vertices, b, d, cc)
+        m.normals = vertex_normals(m)
+        return m
+
+    per = max(1, int(round(s.segment / 2)))  # slices per piece
+    for k, i0 in enumerate(range(0, len(rc) - 1, per)):
+        i1 = min(i0 + per, len(rc) - 1)
+        road = strip(i0, i1, [2, 3, 4], lambda o: hw - o, ASPHALT_TEX)
+        left = strip(i0, i1, [0, 1], lambda o: o - hw, EDGE_TEX)
+        right = strip(i0, i1, [5, 6], lambda o: -o - hw, EDGE_TEX)
+        kerb = merge(left, right)
+        out.physics[f"ROAD_{k}"] = road
+        out.physics[f"KERB_{k}"] = kerb
+        out.asphalt[k] = both_sides(road)
+        out.edges[k] = both_sides(kerb)
+
+    walls = _walls(inside, xs, ys, H, ox, oy, s.wall_height)
+    for k, m in split_by(walls, piece_ac(walls)).items():
+        out.physics[f"WALL_{k}"] = m
     out.centre = np.column_stack([c[:, 0] - ox, -(c[:, 1] - oy)])
     out.road_y = hr
+    return out
+
+
+def merge(*meshes: Mesh) -> Mesh:
+    out = Mesh()
+    for m in meshes:
+        base = len(out.vertices)
+        out.vertices += m.vertices
+        out.normals += m.normals
+        out.uvs += m.uvs
+        out.indices += [i + base for i in m.indices]
+    return out
+
+
+def split_by(m: Mesh, keys: list) -> dict:
+    """The triangles of m grouped by a key per triangle, each group its own mesh."""
+    groups: dict = {}
+    for t, k in enumerate(keys):
+        groups.setdefault(k, []).append(t)
+    out = {}
+    for k, tris in groups.items():
+        sub, remap = Mesh(), {}
+        for t in tris:
+            for i in m.indices[3 * t:3 * t + 3]:
+                if i not in remap:
+                    remap[i] = len(sub.vertices)
+                    sub.vertices.append(m.vertices[i])
+                    if m.normals:
+                        sub.normals.append(m.normals[i])
+                    if m.uvs:
+                        sub.uvs.append(m.uvs[i])
+                sub.indices.append(remap[i])
+        out[k] = sub
     return out
 
 
@@ -209,7 +266,7 @@ def _uv(x: float, y: float, key: tuple[int, int], tile: float) -> tuple[float, f
     return ((x - x0) / (x1 - x0), (y1 - y) / (y1 - y0))
 
 
-def _grid_mesh(cells, xs, ys, H, dzx, dzy, ox, oy, uv_tile=None, origin_rd=None) -> Mesh:
+def _grid_mesh(cells, xs, ys, H, dzx, dzy, ox, oy, uv_tile=None) -> Mesh:
     m = Mesh()
     index: dict[tuple[int, int], int] = {}
 
@@ -299,15 +356,25 @@ def _walls(inside, xs, ys, H, ox, oy, height) -> Mesh:
     return m
 
 
-def background(ground: Heights, bbox, cell: float, origin, drop: float = 0.5, hole=None) -> Mesh:
-    """Coarse landscape for the view, `drop` m under the real ground so it never pokes through the corridor.
-    hole(x, y) -> bool array: cells to leave out (inside the corridor)."""
+def background(ground: Heights, bbox, cell: float, origin, drop: float = 0.5, hole=None,
+               floor: Heights | None = None) -> Mesh:
+    """Coarse landscape for the view, `drop` m under the ground so it never pokes through the corridor.
+    hole(x, y) -> bool array: cells to leave out (inside the corridor). floor: the detailed ground; where it
+    reaches, the landscape stays under its lowest point within one cell (ditches included)."""
     ox, oy = origin
     x0, y0, x1, y1 = bbox
     xs = np.arange(x0, x1 + cell / 2, cell)
     ys = np.arange(y0, y1 + cell / 2, cell)
     gx, gy = np.meshgrid(xs, ys)
-    H = ground.at(gx, gy) - drop
+    H = ground.at(gx, gy)
+    if floor is not None:
+        r = int(np.ceil(cell / floor.res))
+        low = Heights(minimum_filter(floor.h, size=2 * r + 1, mode="nearest"), floor.x0, floor.y_top, floor.res)
+        x1f = floor.x0 + floor.h.shape[1] * floor.res
+        y0f = floor.y_top - floor.h.shape[0] * floor.res
+        on = (gx >= floor.x0) & (gx <= x1f) & (gy >= y0f) & (gy <= floor.y_top)
+        H = np.where(on, np.minimum(H, low.at(gx, gy)), H)
+    H = H - drop
     dzx = np.gradient(H, cell, axis=1)
     dzy = np.gradient(H, cell, axis=0)
     cx, cy = np.meshgrid(xs[:-1] + cell / 2, ys[:-1] + cell / 2)
