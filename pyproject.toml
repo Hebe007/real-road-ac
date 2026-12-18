@@ -1,0 +1,10 @@
+[project]
+name = "realroad"
+version = "0.1.0"
+description = "Build an Assetto Corsa track of a real Dutch road from open map data"
+requires-python = ">=3.11"
+dependencies = ["numpy", "scipy", "pillow>=11.2", "pyproj", "tifffile", "imagecodecs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
