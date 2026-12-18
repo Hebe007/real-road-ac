@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, gaussian_filter1d, minimum_filter
+from scipy.ndimage import gaussian_filter, minimum_filter, minimum_filter1d
 from scipy.spatial import cKDTree
 
 from .kn5 import Mesh
@@ -81,7 +81,9 @@ def fill_gaps(h: np.ndarray) -> np.ndarray:
 
 ASPHALT_TEX = 3.0  # metres of road per repeat of the asphalt texture
 EDGE_TEX = 1.0  # ... of the edge-block texture
+PAVER_TEX = 1.0  # ... of the plateau paving
 EDGE_DROP = (0.015, 0.03)  # edge strip below the asphalt: inner side, outer side
+PAVE_RAMP = 1.5  # plateau ramps are this long (paving starts at the foot of the ramp)
 
 
 @dataclass
@@ -90,38 +92,24 @@ class Built:
     looks: dict[tuple[int, int], Mesh] = field(default_factory=dict)  # photo tile -> ground
     asphalt: dict[int, Mesh] = field(default_factory=dict)  # piece -> asphalt (looks)
     edges: dict[int, Mesh] = field(default_factory=dict)  # piece -> edge strips (looks)
+    pavers: dict[int, Mesh] = field(default_factory=dict)  # piece -> paved plateau tops and ramps (looks)
     centre: np.ndarray | None = None  # centre line, AC x/z, 1 m apart
     road_y: np.ndarray | None = None  # road height along it
 
 
-def road_heights(c: np.ndarray, ground: Heights, smooth_m: float = 6.0, step: float = 1.0,
-                 survey: Heights | None = None) -> np.ndarray:
-    """Height of the road along centre line c (points `step` m apart): the ground under it, averaged across and
-    smoothed along so small bumps in the survey don't become bumps in the road. survey: the heights before gaps
-    were filled; where the road crosses a gap (a bridge over water) it runs straight from one end to the other."""
-    t = np.gradient(c, axis=0)
-    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
-    n = np.column_stack([-t[:, 1], t[:, 0]])
-    src = survey or ground
-    samples = np.array([src.at(c[:, 0] + n[:, 0] * o, c[:, 1] + n[:, 1] * o) for o in (-1.0, 0.0, 1.0)])
-    known = np.isfinite(samples)
-    h = np.where(known, samples, 0).sum(axis=0) / np.maximum(known.sum(axis=0), 1)
-    ok = known.any(axis=0)
-    if not ok.any():
-        h = ground.at(c[:, 0], c[:, 1])
-    elif not ok.all():
-        i = np.arange(len(h))
-        h[~ok] = np.interp(i[~ok], i[ok], h[ok])
-    return gaussian_filter1d(h, smooth_m / step, mode="nearest")
-
-
-def corridor(c: np.ndarray, hr: np.ndarray, ground: Heights, origin: tuple[float, float], s: Settings) -> Built:
-    """c: centre line (RD, 1 m apart), hr: road heights along it."""
+def corridor(c: np.ndarray, profile, ground: Heights, origin: tuple[float, float], s: Settings) -> Built:
+    """c: centre line (RD, 1 m apart), profile: the road's heights along it (profile.RoadProfile)."""
     ox, oy = origin
-    dense = resample([tuple(p) for p in c], 0.5)
-    dense_h = np.interp(np.linspace(0, len(c) - 1, len(dense)), np.arange(len(c)), hr)
-    tree = cKDTree(dense)
     hw = s.road_width / 2
+    lines = (hw, hw / 2, 0.0, -hw / 2, -hw)  # lines along the asphalt, left to right
+    hr = profile.height(profile.s, 0.0, hw)
+    # the ground under the road follows the road's lowest line nearby, so it never pokes up through plateau ramps
+    # or bumps
+    low = np.min([profile.height(profile.s, o, hw) for o in lines], axis=0)
+    low = minimum_filter1d(low, 5, mode="nearest")
+    dense = resample([tuple(p) for p in c], 0.5)
+    dense_h = np.interp(np.linspace(0, len(c) - 1, len(dense)), np.arange(len(c)), low)
+    tree = cKDTree(dense)
 
     # ground lattice (vertices on multiples of the cell size, so cells never straddle a photo tile)
     lo = np.floor((c.min(axis=0) - s.corridor - s.cell) / s.cell) * s.cell
@@ -170,20 +158,29 @@ def corridor(c: np.ndarray, hr: np.ndarray, ground: Heights, origin: tuple[float
         sel = cells[(tx == key[0]) & (ty == key[1])]
         out.looks[key] = both_sides(_grid_mesh(sel, xs, ys, H, dzx, dzy, ox, oy, uv_tile=(key, s.tile)))
 
-    # road: a slice across every 2 m: edge strip, asphalt (edge, crown, edge), edge strip
-    idx = np.arange(0, len(c), 2)
-    if idx[-1] != len(c) - 1:
-        idx = np.append(idx, len(c) - 1)
-    rc, rh = c[idx], hr[idx]
-    along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(rc, axis=0).T))])
-    tg = np.gradient(rc, axis=0)
+    # road: a slice across every 2 m (every 0.5 m on plateaus and bumpy stretches): edge strip, asphalt (five
+    # lines: edge, between, crown, between, edge), edge strip
+    length = float(profile.s[-1])
+    fine = np.arange(0, length, 0.5)
+    marks = [m for up, down, _ in profile.plateaus for m in (up - PAVE_RAMP / 2, down + PAVE_RAMP / 2)]
+    sl = np.unique(np.round(np.concatenate([np.arange(0, length, 2.0), fine[profile.in_detail(fine)], marks,
+                                            [length]]), 3))
+    sl = sl[(sl >= 0) & (sl <= length)]
+    rc = np.column_stack([np.interp(sl, profile.s, c[:, 0]), np.interp(sl, profile.s, c[:, 1])])
+    ahead = np.column_stack([np.interp(sl + 0.5, profile.s, c[:, 0]), np.interp(sl + 0.5, profile.s, c[:, 1])])
+    behind = np.column_stack([np.interp(sl - 0.5, profile.s, c[:, 0]), np.interp(sl - 0.5, profile.s, c[:, 1])])
+    tg = ahead - behind
     tg /= np.maximum(np.linalg.norm(tg, axis=1, keepdims=True), 1e-9)
     nrm = np.column_stack([-tg[:, 1], tg[:, 0]])  # to the left
     e_in, e_out = EDGE_DROP
-    rows = [(hw + s.edge, -e_out), (hw, -e_in), (hw, 0.0), (0.0, s.camber), (-hw, 0.0), (-hw, -e_in),
-            (-hw - s.edge, -e_out)]
-    pts = np.stack([np.column_stack([rc + nrm * off, rh + up]) for off, up in rows], axis=1)  # (n, 7, xyh)
-    offs = [off for off, _ in rows]
+    # (offset from the centre, which asphalt line's height it follows, extra height)
+    rows = [(hw + s.edge, hw, -e_out), (hw, hw, -e_in)]
+    rows += [(o, o, s.camber * (1 - (o / hw) ** 2)) for o in lines]
+    rows += [(-hw, -hw, -e_in), (-hw - s.edge, -hw, -e_out)]
+    pts = np.stack([np.column_stack([rc + nrm * off, profile.height(sl, follow, hw) + up])
+                    for off, follow, up in rows], axis=1)  # (n, 9, xyh)
+    offs = [off for off, _, _ in rows]
+    road_cols, left_cols, right_cols = [2, 3, 4, 5, 6], [0, 1], [7, 8]
 
     def strip(i0: int, i1: int, cols: list[int], u_of, tex: float) -> Mesh:
         m = Mesh()
@@ -191,7 +188,7 @@ def corridor(c: np.ndarray, hr: np.ndarray, ground: Heights, origin: tuple[float
             for j in cols:
                 x, y, h = pts[i, j]
                 m.vertices.append((float(x - ox), float(h), float(-(y - oy))))
-                m.uvs.append((u_of(offs[j]) / tex, float(along[i]) / tex))
+                m.uvs.append((u_of(offs[j]) / tex, float(sl[i]) / tex))
         w = len(cols)
         for i in range(i1 - i0):
             for j in range(w - 1):
@@ -200,17 +197,35 @@ def corridor(c: np.ndarray, hr: np.ndarray, ground: Heights, origin: tuple[float
         m.normals = vertex_normals(m)
         return m
 
-    per = max(1, int(round(s.segment / 2)))  # slices per piece
-    for k, i0 in enumerate(range(0, len(rc) - 1, per)):
-        i1 = min(i0 + per, len(rc) - 1)
-        road = strip(i0, i1, [2, 3, 4], lambda o: hw - o, ASPHALT_TEX)
-        left = strip(i0, i1, [0, 1], lambda o: o - hw, EDGE_TEX)
-        right = strip(i0, i1, [5, 6], lambda o: -o - hw, EDGE_TEX)
-        kerb = merge(left, right)
+    def paved(x: float) -> bool:
+        return any(up - PAVE_RAMP / 2 <= x <= down + PAVE_RAMP / 2 for up, down, _ in profile.plateaus)
+
+    nseg = int(np.ceil(length / s.segment)) or 1
+    for k in range(nseg):
+        i0 = int(np.searchsorted(sl, k * s.segment))
+        i1 = min(int(np.searchsorted(sl, (k + 1) * s.segment)), len(sl) - 1)
+        if i1 <= i0:
+            continue
+        road = strip(i0, i1, road_cols, lambda o: hw - o, ASPHALT_TEX)
+        kerb = merge(strip(i0, i1, left_cols, lambda o: o - hw, EDGE_TEX),
+                     strip(i0, i1, right_cols, lambda o: -o - hw, EDGE_TEX))
         out.physics[f"ROAD_{k}"] = road
         out.physics[f"KERB_{k}"] = kerb
-        out.asphalt[k] = both_sides(road)
         out.edges[k] = both_sides(kerb)
+        # looks: asphalt, with paving on plateaus
+        asphalt, pave = [], []
+        r0 = i0
+        for i in range(i0, i1):
+            here = paved((sl[i] + sl[i + 1]) / 2)
+            last = i + 1 == i1
+            if last or paved((sl[i + 1] + sl[i + 2]) / 2) != here:
+                (pave if here else asphalt).append(strip(r0, i + 1, road_cols, lambda o: hw - o,
+                                                         PAVER_TEX if here else ASPHALT_TEX))
+                r0 = i + 1
+        if asphalt:
+            out.asphalt[k] = both_sides(merge(*asphalt))
+        if pave:
+            out.pavers[k] = both_sides(merge(*pave))
 
     walls = _walls(inside, xs, ys, H, ox, oy, s.wall_height)
     for k, m in split_by(walls, piece_ac(walls)).items():

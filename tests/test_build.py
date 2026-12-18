@@ -2,7 +2,8 @@ import math
 
 import numpy as np
 
-from realroad.build import Heights, Settings, background, corridor, fill_gaps, merge, road_heights
+from realroad.build import Heights, Settings, background, corridor, fill_gaps, merge
+from realroad.profile import make_profile
 from realroad.kn5 import Mesh
 
 
@@ -18,11 +19,11 @@ def line_l():  # 150 m east, then 100 m north
     return smooth_centerline(a, 1.0, 4.0)
 
 
-def build(ground=None, s=None):
+def build(ground=None, s=None, profile=None):
     c = line_l()
     ground = ground or flat()
-    hr = road_heights(c, ground)
-    return c, corridor(c, hr, ground, (75.0, 50.0), s or Settings()), hr
+    profile = profile or make_profile(c, ground)
+    return c, corridor(c, profile, ground, (75.0, 50.0), s or Settings()), profile
 
 
 def phys(b, key):
@@ -63,7 +64,7 @@ def test_road_width_and_heights_follow_slope():
     s = Settings(road_width=6.0)
     c, b, hr = build(flat(0.0, 0.01), s)
     v = np.asarray(b.physics["ROAD_0"].vertices)
-    left, right = v[0::3], v[2::3]
+    left, right = v[0::5], v[4::5]
     w = np.hypot(left[:, 0] - right[:, 0], left[:, 2] - right[:, 2])
     assert np.allclose(w, 6.0, atol=0.05)
     v = np.asarray(phys(b, "ROAD").vertices)
@@ -116,8 +117,8 @@ def test_bridge_gap_is_a_straight_line():
     h[:, 140:160] = np.nan  # x 90..110 unknown, ground all around at 1 m
     survey = Heights(h, -50.0, 50.0, 1.0)
     ground = Heights(fill_gaps(h) - np.isnan(h) * 2.0, -50.0, 50.0, 1.0)  # filled 2 m lower: must not be used
-    r = road_heights(c, ground, survey=survey)
-    assert np.allclose(r, 1.0, atol=1e-3)
+    p = make_profile(c, ground, survey=survey)
+    assert np.allclose(p.height(p.s), 1.0, atol=1e-3)
 
 
 def test_edge_strips_sit_just_below_the_asphalt_either_side():

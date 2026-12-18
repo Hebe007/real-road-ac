@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 from .build import Built
 from .dds import dxt1_mipmapped
 from .kn5 import Material, Mesh, Node, dummy, write_kn5
-from .textures import asphalt, edge_blocks
+from .textures import asphalt, edge_blocks, pavers
 
 # Road from Los Setto's tuned values; edge strips (concrete grass blocks) bumpy with a little less grip; grass
 # drivable (rally-like) so a trip onto the verge isn't the end of the run.
@@ -102,12 +102,15 @@ def write(out: Path, name: str, b: Built, photos: dict[tuple[int, int], Image.Im
     (folder / "ui").mkdir(parents=True, exist_ok=True)
 
     textures: dict[str, bytes] = {"asphalt.dds": dxt1_mipmapped(asphalt()),
-                                  "edge_blocks.dds": dxt1_mipmapped(edge_blocks())}
+                                  "edge_blocks.dds": dxt1_mipmapped(edge_blocks()),
+                                  "pavers.dds": dxt1_mipmapped(pavers())}
     materials: list[Material] = [Material("physics"), Material("asphalt", "asphalt.dds", 0.45, 0.45),
-                                 Material("edge_blocks", "edge_blocks.dds", 0.45, 0.45)]
+                                 Material("edge_blocks", "edge_blocks.dds", 0.45, 0.45),
+                                 Material("pavers", "pavers.dds", 0.45, 0.45)]
     nodes: list[Node] = [Node(f"1{key}", mesh, 0, visible=False) for key, mesh in b.physics.items() if mesh.indices]
     nodes += [Node(f"asphalt_{k}", m, 1) for k, m in sorted(b.asphalt.items()) if m.indices]
     nodes += [Node(f"edge_{k}", m, 2) for k, m in sorted(b.edges.items()) if m.indices]
+    nodes += [Node(f"pavers_{k}", m, 3) for k, m in sorted(b.pavers.items()) if m.indices]
     for key in sorted(b.looks):
         ground = b.looks[key]
         tex = f"photo_{key[0]}_{key[1]}.dds"

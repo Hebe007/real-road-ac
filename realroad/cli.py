@@ -14,7 +14,8 @@ from PIL import Image, ImageDraw
 from scipy.spatial import cKDTree
 
 from . import gmaps, pdok
-from .build import Heights, Settings, background, corridor, fill_gaps, road_heights, tile_bbox
+from .build import Heights, Settings, background, corridor, fill_gaps, tile_bbox
+from .profile import Dip, make_profile
 from .route import shortest, smooth_centerline
 from .track import write
 
@@ -40,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--corridor", type=float, default=Settings.corridor, help="drivable metres either side")
     ap.add_argument("--texture", type=int, default=2048, help="photo pixels per 256 m tile (1024 or 2048)")
     ap.add_argument("--reverse", action="store_true", help="drive it the other way")
+    ap.add_argument("--dips", default="", help="dips in the road (tree roots), metres from the start: 2998,3074,...")
+    ap.add_argument("--dip-depth", type=float, default=4.0, help="dip depth, cm")
+    ap.add_argument("--dip-side", choices=("left", "right", "both"), default="left",
+                    help="which wheels feel the dips most (driving direction)")
+    ap.add_argument("--no-plateaus", action="store_true", help="don't build the speed plateaus found in the survey")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if not re.fullmatch(r"[a-z0-9_]+", args.name):
@@ -79,9 +85,13 @@ def main(argv: list[str] | None = None) -> int:
     gaps = float(np.isnan(h).mean())
     ground = Heights(fill_gaps(h), x0, ytop, 1.0)
     log.info("  %.0f%% of the ground had no height (water, buildings), filled in", gaps * 100)
-    hr = road_heights(c, ground, survey=Heights(h, x0, ytop, 1.0))
+    profile = make_profile(c, ground, survey=Heights(h, x0, ytop, 1.0), plateaus=not args.no_plateaus,
+                           dips=[Dip(float(v), args.dip_depth / 100, args.dip_side)
+                                 for v in args.dips.split(",") if v.strip()])
+    for up, down, ph in profile.plateaus:
+        log.info("speed plateau at %.0f-%.0f m, %.0f cm high", up, down, ph * 100)
     origin = (float(np.round((c[:, 0].min() + c[:, 0].max()) / 2)), float(np.round((c[:, 1].min() + c[:, 1].max()) / 2)))
-    b = corridor(c, hr, ground, origin, s)
+    b = corridor(c, profile, ground, origin, s)
 
     log.info("downloading photos (%d tiles)...", len(b.looks))
     photos = {k: pdok.photo(tile_bbox(k, s.tile), args.texture) for k in b.looks}

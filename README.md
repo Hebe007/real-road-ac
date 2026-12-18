@@ -17,6 +17,9 @@ Netherlands only: all data is Dutch open data from PDOK.
 The track lands in `out/my_road/` (and `out/my_road.zip`). Copy the `my_road` folder into
 `assettocorsa\content\tracks\` and pick it in Content Manager.
 
+Speed plateaus in the survey are found and built automatically. Dips from tree roots can be added by hand:
+`--dips 2998,3074` (metres from the start), `--dip-depth 4` (cm), `--dip-side left`.
+
 Options: `--width 4.5` (asphalt width, m), `--edge 0.5` (edge strips, m; 0 = none), `--corridor 30` (drivable m
 either side), `--texture 1024` (softer photos, smaller file), `--reverse` (the other way), `--via lat,lon` (force the route past a point),
 `--from lat,lon --to lat,lon` (instead of a link), `--title "..."` (name in the game).

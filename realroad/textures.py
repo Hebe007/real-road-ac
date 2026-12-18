@@ -45,3 +45,18 @@ def edge_blocks(size: int = 512, seed: int = 2, blocks: int = 2) -> Image.Image:
     fill = soil * (1 - grass_amt[..., None]) + grass * grass_amt[..., None]
     rgb = np.where(hole[..., None], fill, np.stack([concrete, concrete * 0.99, concrete * 0.96], -1))
     return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+def pavers(size: int = 512, seed: int = 3, per_m: int = 5) -> Image.Image:
+    """Light concrete paving bricks (20 x 10 cm, half-brick bond) as on Dutch speed plateaus; the texture spans 1 m."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:size, 0:size] / size  # metres (texture = 1 m)
+    row = np.floor(y * per_m * 2).astype(int)  # 10 cm rows along the road
+    bx = x * per_m + 0.5 * (row % 2)  # 20 cm bricks across, every other row shifted half a brick
+    col = np.floor(bx).astype(int)
+    joint = (np.minimum(bx % 1, 1 - bx % 1) < 0.04) | (np.minimum((y * per_m * 2) % 1, 1 - (y * per_m * 2) % 1) < 0.08)
+    shade = rng.normal(0, 7, (per_m * 2 + 1, per_m + 2))[row % (per_m * 2), col % per_m]
+    v = 158 + shade + 6 * _noise(size, 6, rng) + 6 * rng.standard_normal((size, size))
+    v = np.where(joint, v - 50, v)
+    rgb = np.stack([v * 1.02, v, v * 0.95], axis=-1)
+    return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
