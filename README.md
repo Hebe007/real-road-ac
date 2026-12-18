@@ -18,7 +18,9 @@ The track lands in `out/my_road/` (and `out/my_road.zip`). Copy the `my_road` fo
 `assettocorsa\content\tracks\` and pick it in Content Manager.
 
 Speed plateaus in the survey are found and built automatically. Dips from tree roots can be added by hand:
-`--dips 2998,3074` (metres from the start), `--dip-depth 4` (cm), `--dip-side left`.
+`--dips 2998,3074` (metres from the start), `--dip-depth 4` (cm), `--dip-side left`. Brick-paved stretches
+(a brick bridge): `--pave 2120-2141`. A sharp bump across the road (a bridge joint): `--bump 2141` or `--bump 2141:3.5`
+(height in cm).
 
 Options: `--width 4.5` (asphalt width, m), `--edge 0.5` (edge strips, m; 0 = none), `--corridor 30` (drivable m
 either side), `--texture 1024` (softer photos, smaller file), `--reverse` (the other way), `--via lat,lon` (force the route past a point),

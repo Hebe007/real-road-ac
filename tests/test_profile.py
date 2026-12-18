@@ -50,14 +50,42 @@ def test_road_follows_plateau_and_ground_stays_under():
     c = straight()
     p = make_profile(c, g, dips=[Dip(220.0, 0.05, "left")])
     b = corridor(c, p, g, (150.0, 0.0), Settings())
-    road = merge(*[m for k, m in b.physics.items() if k.startswith("ROAD")])
+    road = merge(*[m for k, m in b.physics.items() if k.startswith(("ROAD", "BRICK"))])
     v = np.asarray(road.vertices)
     top = v[(np.abs(v[:, 0] - 7) < 3)]  # around x = 157 (AC x = x - 150)
     assert top[:, 1].min() > 0.27
-    assert b.pavers  # the plateau is paved
+    assert b.pavers and any(k.startswith("BRICK") for k in b.physics)  # the plateau is paved
     grass = merge(*[m for k, m in b.physics.items() if k.startswith("GRASS")])
     gv = np.asarray(grass.vertices)
     from scipy.spatial import cKDTree
     _, i = cKDTree(v[:, [0, 2]]).query(gv[:, [0, 2]])
     near = np.hypot(*(gv[:, [0, 2]] - v[i][:, [0, 2]]).T) < 0.8
     assert (gv[near, 1] < v[i][near, 1] - 0.02).all()
+
+
+def test_a_paved_stretch_is_brick_and_the_rest_asphalt():
+    c = straight()
+    g = ground_with(lambda x: 0.0 * x)
+    p = make_profile(c, g, paved=[(120.0, 141.0)])
+    b = corridor(c, p, g, (150.0, 0.0), Settings())
+    brick = merge(*[m for k, m in b.physics.items() if k.startswith("BRICK")])
+    road = merge(*[m for k, m in b.physics.items() if k.startswith("ROAD")])
+    bx = np.asarray(brick.vertices)[:, 0] + 150
+    rx = np.asarray(road.vertices)[:, 0] + 150
+    assert abs(bx.min() - 120) < 0.01 and abs(bx.max() - 141) < 0.01
+    assert not ((rx > 120.5) & (rx < 140.5)).any()
+    assert rx.min() < 1 and rx.max() > 299
+
+
+def test_a_bump_is_short_sharp_and_across_the_whole_road():
+    c = straight()
+    g = ground_with(lambda x: 0.0 * x)
+    p = make_profile(c, g, dips=[Dip(141.0, -0.035, "both", 0.8)])
+    for lat in (2.0, 0.0, -2.0):
+        assert abs(p.height(141.0, lat) - 0.035) < 1e-4
+        assert abs(p.height(141.45, lat)) < 1e-6
+    b = corridor(c, p, g, (150.0, 0.0), Settings())
+    road = merge(*[m for k, m in b.physics.items() if k.startswith("ROAD")])
+    v = np.asarray(road.vertices)
+    near = np.abs(v[:, 0] + 150 - 141) < 0.4
+    assert near.sum() >= 5 * 5 and v[near, 1].max() > 0.03  # finely sliced, and the ridge is in the mesh

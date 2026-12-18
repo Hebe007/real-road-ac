@@ -16,10 +16,22 @@ from scipy.spatial import cKDTree
 from . import gmaps, pdok
 from .build import Heights, Settings, background, corridor, fill_gaps, tile_bbox
 from .profile import Dip, make_profile
+
+BUMP_LENGTH = 0.8  # metres: a short, sharp ridge
 from .route import shortest, smooth_centerline
 from .track import write
 
 log = logging.getLogger("realroad")
+
+
+def _span(text: str) -> tuple[float, float]:
+    a, b = (float(v) for v in text.split("-"))
+    return min(a, b), max(a, b)
+
+
+def _bump(text: str) -> Dip:
+    at, _, height = text.partition(":")
+    return Dip(float(at), -float(height or 3.5) / 100, "both", BUMP_LENGTH)
 
 
 def _latlon(text: str) -> tuple[float, float]:
@@ -45,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dip-depth", type=float, default=4.0, help="dip depth, cm")
     ap.add_argument("--dip-side", choices=("left", "right", "both"), default="left",
                     help="which wheels feel the dips most (driving direction)")
+    ap.add_argument("--pave", action="append", default=[],
+                    help="a brick-paved stretch (a brick bridge), metres from the start: FROM-TO (repeatable)")
+    ap.add_argument("--bump", action="append", default=[],
+                    help="a short sharp bump across the road (a bridge joint): AT or AT:HEIGHT_CM, metres from the start")
     ap.add_argument("--no-plateaus", action="store_true", help="don't build the speed plateaus found in the survey")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -87,7 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     log.info("  %.0f%% of the ground had no height (water, buildings), filled in", gaps * 100)
     profile = make_profile(c, ground, survey=Heights(h, x0, ytop, 1.0), plateaus=not args.no_plateaus,
                            dips=[Dip(float(v), args.dip_depth / 100, args.dip_side)
-                                 for v in args.dips.split(",") if v.strip()])
+                                 for v in args.dips.split(",") if v.strip()] + [_bump(b) for b in args.bump],
+                           paved=[_span(p) for p in args.pave])
     for up, down, ph in profile.plateaus:
         log.info("speed plateau at %.0f-%.0f m, %.0f cm high", up, down, ph * 100)
     origin = (float(np.round((c[:, 0].min() + c[:, 0].max()) / 2)), float(np.round((c[:, 1].min() + c[:, 1].max()) / 2)))

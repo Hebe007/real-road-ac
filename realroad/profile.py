@@ -44,7 +44,18 @@ class RoadProfile:
     s: np.ndarray  # arc length of the centre line points (m)
     base: np.ndarray  # smoothed road height there
     plateaus: list[tuple[float, float, float]] = field(default_factory=list)  # (up ramp middle, down ramp middle, height)
-    dips: list[Dip] = field(default_factory=list)
+    dips: list[Dip] = field(default_factory=list)  # a negative depth makes a bump
+    paved: list[tuple[float, float]] = field(default_factory=list)  # brick stretches (from, to), besides plateaus
+
+    def paved_spans(self) -> list[tuple[float, float]]:
+        """Brick-paved stretches: the hand-given ones and every plateau from the foot of one ramp to the other."""
+        return sorted(list(self.paved) + [(up - RAMP / 2, down + RAMP / 2) for up, down, _ in self.plateaus])
+
+    def extra_slices(self) -> np.ndarray:
+        """Slice positions short dips and bumps need (at least 8 slices over their length)."""
+        out = [np.arange(d.at - d.length / 2 - 0.5, d.at + d.length / 2 + 0.5, min(0.5, d.length / 8))
+               for d in self.dips]
+        return np.concatenate(out) if out else np.zeros(0)
 
     def height(self, s, lateral: float = 0.0, half_width: float = 2.25) -> np.ndarray:
         """Road surface height at arc length(s) s, `lateral` m left of the centre (camber not included)."""
@@ -113,7 +124,8 @@ def find_plateaus(h: np.ndarray, gap: np.ndarray) -> list[tuple[int, int]]:
 
 
 def make_profile(c: np.ndarray, ground: Heights, survey: Heights | None = None, smooth_m: float = 6.0,
-                 dips: list[Dip] | None = None, plateaus: bool = True) -> RoadProfile:
+                 dips: list[Dip] | None = None, plateaus: bool = True,
+                 paved: list[tuple[float, float]] | None = None) -> RoadProfile:
     """c: centre line, 1 m apart."""
     h, gap = survey_line(c, ground, survey)
     s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(c, axis=0).T))])
@@ -137,4 +149,4 @@ def make_profile(c: np.ndarray, ground: Heights, survey: Heights | None = None, 
         top = (ramp(u, 1) + ramp(d, -1)) / 2
         if top > 0.03:
             pl.append((float(s[u] + STEP / 2), float(s[d] + STEP / 2), float(top)))
-    return RoadProfile(s, base, pl, list(dips or []))
+    return RoadProfile(s, base, pl, list(dips or []), list(paved or []))

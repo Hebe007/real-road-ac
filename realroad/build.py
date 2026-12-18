@@ -88,11 +88,11 @@ PAVE_RAMP = 1.5  # plateau ramps are this long (paving starts at the foot of the
 
 @dataclass
 class Built:
-    physics: dict[str, Mesh] = field(default_factory=dict)  # "ROAD_3", "KERB_3", "GRASS_3", "WALL_3" (piece 3)
+    physics: dict[str, Mesh] = field(default_factory=dict)  # "ROAD_3", "BRICK_3", "KERB_3", "GRASS_3", "WALL_3"
     looks: dict[tuple[int, int], Mesh] = field(default_factory=dict)  # photo tile -> ground
     asphalt: dict[int, Mesh] = field(default_factory=dict)  # piece -> asphalt (looks)
     edges: dict[int, Mesh] = field(default_factory=dict)  # piece -> edge strips (looks)
-    pavers: dict[int, Mesh] = field(default_factory=dict)  # piece -> paved plateau tops and ramps (looks)
+    pavers: dict[int, Mesh] = field(default_factory=dict)  # piece -> paving: plateaus, brick bridges (looks)
     centre: np.ndarray | None = None  # centre line, AC x/z, 1 m apart
     road_y: np.ndarray | None = None  # road height along it
 
@@ -162,7 +162,7 @@ def corridor(c: np.ndarray, profile, ground: Heights, origin: tuple[float, float
     # lines: edge, between, crown, between, edge), edge strip
     length = float(profile.s[-1])
     fine = np.arange(0, length, 0.5)
-    marks = [m for up, down, _ in profile.plateaus for m in (up - PAVE_RAMP / 2, down + PAVE_RAMP / 2)]
+    marks = [m for a, b in profile.paved_spans() for m in (a, b)] + list(profile.extra_slices())
     sl = np.unique(np.round(np.concatenate([np.arange(0, length, 2.0), fine[profile.in_detail(fine)], marks,
                                             [length]]), 3))
     sl = sl[(sl >= 0) & (sl <= length)]
@@ -197,8 +197,10 @@ def corridor(c: np.ndarray, profile, ground: Heights, origin: tuple[float, float
         m.normals = vertex_normals(m)
         return m
 
+    spans = profile.paved_spans()
+
     def paved(x: float) -> bool:
-        return any(up - PAVE_RAMP / 2 <= x <= down + PAVE_RAMP / 2 for up, down, _ in profile.plateaus)
+        return any(a <= x <= b for a, b in spans)
 
     nseg = int(np.ceil(length / s.segment)) or 1
     for k in range(nseg):
@@ -206,13 +208,11 @@ def corridor(c: np.ndarray, profile, ground: Heights, origin: tuple[float, float
         i1 = min(int(np.searchsorted(sl, (k + 1) * s.segment)), len(sl) - 1)
         if i1 <= i0:
             continue
-        road = strip(i0, i1, road_cols, lambda o: hw - o, ASPHALT_TEX)
         kerb = merge(strip(i0, i1, left_cols, lambda o: o - hw, EDGE_TEX),
                      strip(i0, i1, right_cols, lambda o: -o - hw, EDGE_TEX))
-        out.physics[f"ROAD_{k}"] = road
         out.physics[f"KERB_{k}"] = kerb
         out.edges[k] = both_sides(kerb)
-        # looks: asphalt, with paving on plateaus
+        # asphalt and paving (plateaus, brick bridges): their own surfaces and looks
         asphalt, pave = [], []
         r0 = i0
         for i in range(i0, i1):
@@ -223,9 +223,11 @@ def corridor(c: np.ndarray, profile, ground: Heights, origin: tuple[float, float
                                                          PAVER_TEX if here else ASPHALT_TEX))
                 r0 = i + 1
         if asphalt:
-            out.asphalt[k] = both_sides(merge(*asphalt))
+            out.physics[f"ROAD_{k}"] = merge(*asphalt)
+            out.asphalt[k] = both_sides(out.physics[f"ROAD_{k}"])
         if pave:
-            out.pavers[k] = both_sides(merge(*pave))
+            out.physics[f"BRICK_{k}"] = merge(*pave)
+            out.pavers[k] = both_sides(out.physics[f"BRICK_{k}"])
 
     walls = _walls(inside, xs, ys, H, ox, oy, s.wall_height)
     for k, m in split_by(walls, piece_ac(walls)).items():
